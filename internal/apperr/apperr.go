@@ -50,6 +50,21 @@ func NotFoundOr(err error, msg string) error {
 	return err
 }
 
+// IsBadValue reports whether PostgreSQL rejected a value sent by the client: text
+// too long (22001), number out of range (22003), or a NUL character, in a text
+// column (22021) or in jsonb (22P05).
+func IsBadValue(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "22001", "22003", "22021", "22P05":
+		return true
+	}
+	return false
+}
+
 // IsUnique reports whether err is a PostgreSQL unique-violation.
 func IsUnique(err error) bool {
 	var pgErr *pgconn.PgError

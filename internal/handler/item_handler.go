@@ -54,9 +54,12 @@ func (h *ItemHandler) List(c *gin.Context) {
 	}
 
 	if boxIDStr := c.Query("boxId"); boxIDStr != "" {
-		if parsed, err := uuid.Parse(boxIDStr); err == nil {
-			filter.BoxID = &parsed
+		parsed, err := uuid.Parse(boxIDStr)
+		if err != nil {
+			SendError(c, http.StatusBadRequest, "INVALID_ID", "Invalid boxId format", nil)
+			return
 		}
+		filter.BoxID = &parsed
 	}
 
 	if lowStockStr := c.Query("isLowStock"); lowStockStr != "" {
@@ -247,7 +250,7 @@ func (h *ItemHandler) UpdateQuantity(c *gin.Context) {
 		return
 	}
 
-	SendSuccess(c, http.StatusOK, gin.H{"id": id, "quantity": *req.Quantity}, "Quantity updated successfully")
+	SendSuccess(c, http.StatusOK, gin.H{"id": id, "quantity": service.RoundQuantity(*req.Quantity)}, "Quantity updated successfully")
 }
 
 func (h *ItemHandler) Delete(c *gin.Context) {

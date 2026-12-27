@@ -87,6 +87,11 @@ func SetupRouter(cfg *config.Config, db *gorm.DB) (*gin.Engine, error) {
 	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("invalid TRUSTED_PROXIES: %w", err)
 	}
+	// Route on the escaped path so a "/" sent as %2F stays inside one parameter
+	// (category names). Values are left escaped here: gin would also turn "+" into a
+	// space, so the handler that needs it unescapes with url.PathUnescape.
+	router.UseRawPath = true
+	router.UnescapePathValues = false
 	router.Use(gin.Recovery())
 	router.Use(gin.Logger())
 	router.Use(middleware.CORSMiddleware(cfg.CORSAllowedOrigins, cfg.AppEnv == "production"))

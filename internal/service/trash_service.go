@@ -39,7 +39,7 @@ type trashService struct {
 // TrashOption customises optional dependencies of the trash service.
 type TrashOption func(*trashService)
 
-// WithTrashFileStorage lets PurgeExpired remove the purged items' media too.
+// WithTrashFileStorage lets every permanent delete remove the purged items' media too.
 func WithTrashFileStorage(p storage.StorageProvider) TrashOption {
 	return func(s *trashService) { s.files = p }
 }
@@ -62,8 +62,41 @@ func (s *trashService) List(userID uuid.UUID) (*TrashContents, error) {
 
 func (s *trashService) RestoreItem(userID, id uuid.UUID) error { return s.repo.RestoreItem(id, userID) }
 func (s *trashService) RestoreBox(userID, id uuid.UUID) error  { return s.repo.RestoreBox(id, userID) }
-func (s *trashService) PurgeItem(userID, id uuid.UUID) error   { return s.repo.PurgeItem(id, userID) }
-func (s *trashService) PurgeBox(userID, id uuid.UUID) error    { return s.repo.PurgeBox(id, userID) }
+func (s *trashService) PurgeItem(userID, id uuid.UUID) error {
+	files, err := s.repo.PurgeItem(id, userID)
+	if err != nil {
+		return err
+	}
+	s.removeFiles(userID, files)
+	return nil
+}
+
+func (s *trashService) PurgeBox(userID, id uuid.UUID) error {
+	files, err := s.repo.PurgeBox(id, userID)
+	if err != nil {
+		return err
+	}
+	s.removeFiles(userID, files)
+	return nil
+}
+
+// removeFiles deletes the media of purged items. The rows are already gone, so
+// failures are only logged.
+func (s *trashService) removeFiles(userID uuid.UUID, files []string) {
+	if s.files == nil {
+		return
+	}
+	for _, f := range files {
+		// A URL in another user's folder is not this user's to delete.
+		if storage.BelongsToOther(f, userID) {
+			log.Printf("trash purge: skipping %s, it belongs to another user", f)
+			continue
+		}
+		if err := s.files.Delete(context.Background(), f); err != nil {
+			log.Printf("trash purge: could not remove %s: %v", f, err)
+		}
+	}
+}
 
 func (s *trashService) Empty(userID uuid.UUID, olderThanDays int) (int64, error) {
 	if olderThanDays < 0 {
@@ -73,7 +106,12 @@ func (s *trashService) Empty(userID uuid.UUID, olderThanDays int) (int64, error)
 	if olderThanDays > 0 {
 		cutoff = time.Now().UTC().AddDate(0, 0, -olderThanDays)
 	}
-	return s.repo.Empty(userID, cutoff)
+	n, files, err := s.repo.Empty(userID, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	s.removeFiles(userID, files)
+	return n, nil
 }
 
 func (s *trashService) PurgeExpired(olderThanDays int) (int64, error) {
@@ -88,28 +126,13 @@ func (s *trashService) PurgeExpired(olderThanDays int) (int64, error) {
 	var total int64
 	for _, uid := range users {
 		// A failure for one user must not stop the others.
-		var files []string
-		if s.files != nil {
-			if files, err = s.repo.MediaTrashedBefore(uid, cutoff); err != nil {
-				log.Printf("trash purge: listing media for %s failed: %v", uid, err)
-				files = nil
-			}
-		}
-		n, err := s.repo.Empty(uid, cutoff)
+		n, files, err := s.repo.Empty(uid, cutoff)
 		if err != nil {
 			log.Printf("trash purge: user %s failed: %v", uid, err)
 			continue
 		}
 		total += n
-		for _, f := range files {
-			if storage.BelongsToOther(f, uid) {
-				log.Printf("trash purge: skipping %s, it belongs to another user", f)
-				continue
-			}
-			if err := s.files.Delete(context.Background(), f); err != nil {
-				log.Printf("trash purge: could not remove %s: %v", f, err)
-			}
-		}
+		s.removeFiles(uid, files)
 	}
 	return total, nil
 }

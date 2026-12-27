@@ -55,7 +55,7 @@ func NewAlertService(db *gorm.DB, settingsRepo repository.SettingsRepository, le
 // carry a warranty but need neither restocking nor an expiry reminder.
 const (
 	warrantyLive = "status NOT IN ('disposed', 'lost')"
-	expiryLive   = "status NOT IN ('disposed', 'lost', 'broken')"
+	expiryLive   = repository.ExpiryLiveCond
 )
 
 // alertWindow holds the date boundaries (YYYY-MM-DD, in the user's timezone) used by every alert query.

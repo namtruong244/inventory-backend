@@ -14,7 +14,7 @@ type Item struct {
 	CategoryID         string                 `gorm:"size:100;not null;index" json:"categoryId"`
 	Name               string                 `gorm:"size:255;not null" json:"name"`
 	Description        string                 `gorm:"type:text;default:''" json:"description"`
-	Quantity           float64                `gorm:"type:numeric(12,2);default:1.0;not null" json:"quantity"`
+	Quantity           float64                `gorm:"type:numeric(12,2);not null" json:"quantity"`
 	Unit               string                 `gorm:"size:30;default:'pcs';not null" json:"unit"`
 	MinQuantity        *float64               `gorm:"type:numeric(12,2)" json:"minQuantity"`
 	IsConsumable       bool                   `gorm:"default:false;not null" json:"isConsumable"`

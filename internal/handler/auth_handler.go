@@ -79,8 +79,9 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	result, err := h.authService.Login(req.Email, req.Password)
 	if err != nil {
-		h.loginByEmail.Allow(limitKey)
+		// A server failure is not a guess at the password, so it costs no attempt.
 		if e, ok := apperr.As(err); ok {
+			h.loginByEmail.Allow(limitKey)
 			SendError(c, http.StatusUnauthorized, "AUTH_FAILED", e.Msg, nil)
 			return
 		}

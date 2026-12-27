@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // TrashRepository manages soft-deleted items and boxes. Only the "roots" of a
@@ -19,15 +20,14 @@ type TrashRepository interface {
 	List(userID uuid.UUID) ([]models.Item, []models.Box, error)
 	RestoreItem(id, userID uuid.UUID) error
 	RestoreBox(id, userID uuid.UUID) error
-	PurgeItem(id, userID uuid.UUID) error
-	PurgeBox(id, userID uuid.UUID) error
+	// The purging methods also return the media URLs of the purged items that no
+	// remaining item of the user still uses, for the caller to delete.
+	PurgeItem(id, userID uuid.UUID) ([]string, error)
+	PurgeBox(id, userID uuid.UUID) ([]string, error)
 	// Empty permanently removes everything trashed before the cutoff (all when cutoff is zero).
-	Empty(userID uuid.UUID, cutoff time.Time) (int64, error)
+	Empty(userID uuid.UUID, cutoff time.Time) (int64, []string, error)
 	// UsersWithTrashBefore lists users that have anything trashed before the cutoff.
 	UsersWithTrashBefore(cutoff time.Time) ([]uuid.UUID, error)
-	// MediaTrashedBefore returns the media URLs of the user's items trashed before
-	// the cutoff and not held back by an open loan (those are not purged).
-	MediaTrashedBefore(userID uuid.UUID, cutoff time.Time) ([]string, error)
 }
 
 type trashRepo struct {
@@ -169,49 +169,116 @@ func blockedError(blocked []models.Item) error {
 // purgeItems permanently deletes the trashed items in scope. Never erase the
 // only record of who is holding the user's belongings: items with an open loan
 // make it fail naming them, or are left in the trash when skipBlocked is set.
-// It returns the items that were left behind.
-func (r *trashRepo) purgeItems(tx *gorm.DB, userID uuid.UUID, scope func(*gorm.DB) *gorm.DB, skipBlocked bool) ([]models.Item, error) {
+// It returns the items that were left behind and the media URLs of the deleted ones.
+func (r *trashRepo) purgeItems(tx *gorm.DB, userID uuid.UUID, scope func(*gorm.DB) *gorm.DB, skipBlocked bool) ([]models.Item, []string, error) {
 	blocked, err := r.blockedItems(tx, userID, scope)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(blocked) > 0 && !skipBlocked {
-		return nil, blockedError(blocked)
+		return nil, nil, blockedError(blocked)
 	}
 	skip := make([]uuid.UUID, 0, len(blocked))
 	for _, it := range blocked {
 		skip = append(skip, it.ID)
 	}
-	scoped := func(q *gorm.DB) *gorm.DB {
-		q = scope(q)
-		if len(skip) > 0 {
-			q = q.Where("id NOT IN ?", skip)
-		}
-		return q
+	q := scope(tx.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "photos", "receipt_photos").
+		Where("user_id = ? AND deleted_at IS NOT NULL", userID))
+	if len(skip) > 0 {
+		q = q.Where("id NOT IN ?", skip)
 	}
-	sub := scoped(tx.Unscoped().Model(&models.Item{}).Select("id").Where("user_id = ? AND deleted_at IS NOT NULL", userID))
-	if err := tx.Where("user_id = ? AND item_id IN (?)", userID, sub).Delete(&models.LendingRecord{}).Error; err != nil {
-		return nil, err
+	var doomed []models.Item
+	if err := q.Find(&doomed).Error; err != nil {
+		return nil, nil, err
 	}
-	if err := tx.Where("user_id = ? AND item_id IN (?)", userID, sub).Delete(&models.StockMovement{}).Error; err != nil {
-		return nil, err
+	if len(doomed) == 0 {
+		return blocked, nil, nil
 	}
-	err = scoped(tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID)).Delete(&models.Item{}).Error
-	return blocked, err
+	ids := make([]uuid.UUID, 0, len(doomed))
+	var files []string
+	for _, it := range doomed {
+		ids = append(ids, it.ID)
+		files = append(files, it.Photos...)
+		files = append(files, it.ReceiptPhotos...)
+	}
+	if err := tx.Where("user_id = ? AND item_id IN ?", userID, ids).Delete(&models.LendingRecord{}).Error; err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Where("user_id = ? AND item_id IN ?", userID, ids).Delete(&models.StockMovement{}).Error; err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Unscoped().Where("user_id = ? AND id IN ?", userID, ids).Delete(&models.Item{}).Error; err != nil {
+		return nil, nil, err
+	}
+	files, err = r.unreferenced(tx, userID, files)
+	return blocked, files, err
 }
 
-func (r *trashRepo) PurgeItem(id, userID uuid.UUID) error {
-	return r.db.Transaction(func(tx *gorm.DB) error {
+// unreferenced drops the URLs that another item of the user (live or trashed) still uses.
+func (r *trashRepo) unreferenced(tx *gorm.DB, userID uuid.UUID, files []string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	var rest []models.Item
+	if err := tx.Unscoped().Select("id", "photos", "receipt_photos").
+		Where("user_id = ?", userID).Find(&rest).Error; err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, it := range rest {
+		for _, f := range it.Photos {
+			used[f] = true
+		}
+		for _, f := range it.ReceiptPhotos {
+			used[f] = true
+		}
+	}
+	var free []string
+	for _, f := range files {
+		if !used[f] {
+			free = append(free, f)
+			used[f] = true // list each file once
+		}
+	}
+	return free, nil
+}
+
+// deleteBoxes permanently deletes the given boxes. A box trashed on its own before
+// its parent still points at it (fk_boxes_parent), so any box staying behind is
+// moved to the root first and remains restorable.
+func (r *trashRepo) deleteBoxes(tx *gorm.DB, userID uuid.UUID, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if err := tx.Unscoped().Model(&models.Box{}).
+		Where("user_id = ? AND parent_id IN ? AND id NOT IN ?", userID, ids, ids).
+		Update("parent_id", nil).Error; err != nil {
+		return 0, err
+	}
+	// One statement: the parent FK is checked at statement end, so child order does not matter.
+	res := tx.Unscoped().Where("user_id = ? AND id IN ?", userID, ids).Delete(&models.Box{})
+	return res.RowsAffected, res.Error
+}
+
+func (r *trashRepo) PurgeItem(id, userID uuid.UUID) ([]string, error) {
+	var files []string
+	err := r.db.Transaction(func(tx *gorm.DB) error {
 		if _, err := r.trashedItem(tx, id, userID); err != nil {
 			return err
 		}
-		_, err := r.purgeItems(tx, userID, func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }, false)
+		var err error
+		_, files, err = r.purgeItems(tx, userID, func(q *gorm.DB) *gorm.DB { return q.Where("id = ?", id) }, false)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
-func (r *trashRepo) PurgeBox(id, userID uuid.UUID) error {
-	return r.db.Transaction(func(tx *gorm.DB) error {
+func (r *trashRepo) PurgeBox(id, userID uuid.UUID) ([]string, error) {
+	var files []string
+	err := r.db.Transaction(func(tx *gorm.DB) error {
 		box, err := r.trashedBox(tx, id, userID)
 		if err != nil {
 			return err
@@ -220,11 +287,18 @@ func (r *trashRepo) PurgeBox(id, userID uuid.UUID) error {
 		if err != nil {
 			return err
 		}
-		if _, err := r.purgeItems(tx, userID, func(q *gorm.DB) *gorm.DB { return q.Where("box_id IN ?", ids) }, false); err != nil {
+		// Includes items trashed on their own earlier: they cannot outlive their box.
+		_, files, err = r.purgeItems(tx, userID, func(q *gorm.DB) *gorm.DB { return q.Where("box_id IN ?", ids) }, false)
+		if err != nil {
 			return err
 		}
-		return tx.Unscoped().Where("id IN ? AND user_id = ?", ids, userID).Delete(&models.Box{}).Error
+		_, err = r.deleteBoxes(tx, userID, ids)
+		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 func (r *trashRepo) UsersWithTrashBefore(cutoff time.Time) ([]uuid.UUID, error) {
@@ -235,25 +309,9 @@ func (r *trashRepo) UsersWithTrashBefore(cutoff time.Time) ([]uuid.UUID, error) 
 	return ids, err
 }
 
-func (r *trashRepo) MediaTrashedBefore(userID uuid.UUID, cutoff time.Time) ([]string, error) {
-	var items []models.Item
-	err := r.db.Unscoped().Select("id", "photos", "receipt_photos").
-		Where(`user_id = ? AND deleted_at IS NOT NULL AND deleted_at < ? AND NOT EXISTS (
-			SELECT 1 FROM lending_records l WHERE l.item_id = items.id AND l.actual_return_date IS NULL)`,
-			userID, cutoff).Find(&items).Error
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, it := range items {
-		files = append(files, it.Photos...)
-		files = append(files, it.ReceiptPhotos...)
-	}
-	return files, nil
-}
-
-func (r *trashRepo) Empty(userID uuid.UUID, cutoff time.Time) (int64, error) {
+func (r *trashRepo) Empty(userID uuid.UUID, cutoff time.Time) (int64, []string, error) {
 	var removed int64
+	var files []string
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		before := func(q *gorm.DB) *gorm.DB {
 			if cutoff.IsZero() {
@@ -264,27 +322,34 @@ func (r *trashRepo) Empty(userID uuid.UUID, cutoff time.Time) (int64, error) {
 		var itemCount int64
 		before(tx.Unscoped().Model(&models.Item{}).Where("user_id = ? AND deleted_at IS NOT NULL", userID)).Count(&itemCount)
 		// Items still on loan stay in the trash, and so do the boxes that hold them.
-		blocked, err := r.purgeItems(tx, userID, before, true)
+		blocked, purged, err := r.purgeItems(tx, userID, before, true)
 		if err != nil {
 			return err
 		}
+		files = purged
 		keep, err := r.boxesToKeep(tx, userID, blocked)
 		if err != nil {
 			return err
 		}
-		del := before(tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID))
+		sel := before(tx.Unscoped().Model(&models.Box{}).Where("user_id = ? AND deleted_at IS NOT NULL", userID))
 		if len(keep) > 0 {
-			del = del.Where("id NOT IN ?", keep)
+			sel = sel.Where("id NOT IN ?", keep)
 		}
-		// One statement: the parent FK is checked at statement end, so child order does not matter.
-		res := del.Delete(&models.Box{})
-		if res.Error != nil {
-			return res.Error
+		var ids []uuid.UUID
+		if err := sel.Pluck("id", &ids).Error; err != nil {
+			return err
 		}
-		removed = itemCount - int64(len(blocked)) + res.RowsAffected
+		boxCount, err := r.deleteBoxes(tx, userID, ids)
+		if err != nil {
+			return err
+		}
+		removed = itemCount - int64(len(blocked)) + boxCount
 		return nil
 	})
-	return removed, err
+	if err != nil {
+		return 0, nil, err
+	}
+	return removed, files, nil
 }
 
 // boxesToKeep returns the trashed boxes that hold a blocked item, plus all their

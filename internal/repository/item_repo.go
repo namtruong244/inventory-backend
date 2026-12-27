@@ -2,6 +2,7 @@ package repository
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -21,7 +22,11 @@ const LowStockCond = `min_quantity IS NOT NULL AND quantity + COALESCE((SELECT S
 // LowStockAlertCond is LowStockCond limited to items that are still around:
 // disposed, lost and broken items never raise low-stock alerts. The dashboard count,
 // the alert list and the isLowStock list filter all use it so their numbers agree.
-const LowStockAlertCond = `status NOT IN ('disposed', 'lost', 'broken') AND ` + LowStockCond
+const LowStockAlertCond = ExpiryLiveCond + ` AND ` + LowStockCond
+
+// ExpiryLiveCond limits expiry reminders to items that are still around and usable:
+// alerts, the health report and the isExpired/isExpiring list filters share it.
+const ExpiryLiveCond = `status NOT IN ('disposed', 'lost', 'broken')`
 
 type ItemFilter struct {
 	Q                 string
@@ -180,7 +185,7 @@ func (r *itemRepo) List(userID uuid.UUID, filter ItemFilter) ([]models.Item, int
 		nowStr = time.Now().UTC().Format("2006-01-02")
 	}
 	if filter.IsExpired != nil && *filter.IsExpired {
-		query = query.Where("expiry_date IS NOT NULL AND expiry_date != '' AND expiry_date < ?", nowStr)
+		query = query.Where(ExpiryLiveCond+" AND expiry_date IS NOT NULL AND expiry_date != '' AND expiry_date < ?", nowStr)
 	}
 
 	if filter.IsExpiring != nil && *filter.IsExpiring {
@@ -190,7 +195,7 @@ func (r *itemRepo) List(userID uuid.UUID, filter ItemFilter) ([]models.Item, int
 		}
 		base, _ := time.Parse("2006-01-02", nowStr)
 		futureDate := base.AddDate(0, 0, days).Format("2006-01-02")
-		query = query.Where("expiry_date IS NOT NULL AND expiry_date != '' AND expiry_date >= ? AND expiry_date <= ?", nowStr, futureDate)
+		query = query.Where(ExpiryLiveCond+" AND expiry_date IS NOT NULL AND expiry_date != '' AND expiry_date >= ? AND expiry_date <= ?", nowStr, futureDate)
 	}
 
 	if err := query.Count(&total).Error; err != nil {
@@ -309,10 +314,12 @@ func (r *itemRepo) ChangeQuantity(id uuid.UUID, userID uuid.UUID, c QuantityChan
 		case c.Set != nil:
 			next = *c.Set
 		}
+		// The column is numeric(12,2); drop float noise such as 0.3-0.1-0.2 < 0.
+		next = math.Round(next*100) / 100
 		if next < 0 {
 			return apperr.Invalid("quantity cannot be negative")
 		}
-		applied = next - item.Quantity
+		applied = math.Round((next-item.Quantity)*100) / 100
 		if applied == 0 {
 			return nil
 		}

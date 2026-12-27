@@ -1,6 +1,8 @@
 package service
 
 import (
+	"strings"
+
 	"inventory_backend/internal/apperr"
 
 	"inventory_backend/internal/models"
@@ -47,6 +49,7 @@ func (s *categoryService) List(userID uuid.UUID) ([]CategoryResponse, error) {
 }
 
 func (s *categoryService) Create(userID uuid.UUID, name string) (*CategoryResponse, error) {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, apperr.Invalid("category name is required")
 	}

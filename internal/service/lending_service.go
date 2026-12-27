@@ -67,6 +67,11 @@ func (s *lendingService) LendItem(userID uuid.UUID, req LendItemRequest) (*model
 		}
 	}
 
+	borrowerName, err := requireText("borrowerName", req.BorrowerName)
+	if err != nil {
+		return nil, err
+	}
+
 	lentDate := time.Now().UTC()
 	if req.LentDate != nil {
 		lentDate = *req.LentDate
@@ -90,7 +95,7 @@ func (s *lendingService) LendItem(userID uuid.UUID, req LendItemRequest) (*model
 		Quantity:           quantity,
 		UserID:             userID,
 		ItemID:             req.ItemID,
-		BorrowerName:       req.BorrowerName,
+		BorrowerName:       borrowerName,
 		BorrowerContact:    req.BorrowerContact,
 		LentDate:           lentDate,
 		ExpectedReturnDate: req.ExpectedReturnDate,
@@ -132,7 +137,8 @@ func translateLendingErr(err error) error {
 		return apperr.NotFound(err.Error())
 	case errors.Is(err, repository.ErrItemAlreadyLent), errors.Is(err, repository.ErrLoanAlreadyClosed):
 		return apperr.Conflict(err.Error())
-	case errors.Is(err, repository.ErrItemNotLendable), errors.Is(err, repository.ErrQuantityExceeds):
+	case errors.Is(err, repository.ErrItemNotLendable), errors.Is(err, repository.ErrQuantityExceeds),
+		errors.Is(err, repository.ErrNothingToLend):
 		return apperr.Invalid(err.Error())
 	}
 	return err

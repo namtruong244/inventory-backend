@@ -59,7 +59,8 @@ Hệ thống quản lý kho & tài sản cá nhân / doanh nghiệp nhỏ bao g�
 }
 ```
 
-- **Mã lỗi theo loại:** dữ liệu không hợp lệ → 400 (`INVALID_INPUT` hoặc `*_FAILED`); không tìm thấy / không thuộc user → 404 `NOT_FOUND`; xung đột (trùng `label`, item đang mượn, cập nhật đồng thời, box còn nội dung khi `cascade=false`) → 409 `CONFLICT`; lỗi không lường trước → 500 `INTERNAL_ERROR` (message chung, chi tiết chỉ ghi log).
+- **Mã lỗi theo loại:** dữ liệu không hợp lệ → 400 (`INVALID_INPUT` hoặc `*_FAILED`); không tìm thấy / không thuộc user → 404 `NOT_FOUND`; xung đột (trùng `label`, item đang mượn, cập nhật đồng thời, box còn nội dung khi `cascade=false`) → 409 `CONFLICT`; lỗi không lường trước → 500 `INTERNAL_ERROR` (message chung, chi tiết chỉ ghi log). Giá trị mà PostgreSQL từ chối (chuỗi quá dài, số vượt phạm vi, ký tự NUL) cũng là 400 `*_FAILED`.
+- **Chuỗi bắt buộc** (tên item/box/danh mục, `label`, `borrowerName`): server cắt khoảng trắng đầu cuối và từ chối chuỗi rỗng (400).
 - **Ngày của item** (`purchaseDate`, `warrantyExpiryDate`, `expiryDate`): server chuẩn hoá về `YYYY-MM-DD` (nhận cả ISO 8601 đầy đủ). Client nên gửi đúng ngày lịch người dùng chọn.
 
 ---
@@ -320,7 +321,7 @@ CREATE INDEX IF NOT EXISTS idx_lending_active ON lending_records(user_id, actual
   ```
 
 #### `POST /api/v1/auth/login`
-Đăng nhập bằng Email/Password.
+Đăng nhập bằng Email/Password. Sai email/mật khẩu → 401 `AUTH_FAILED`; lỗi phía server → 500 và không tính vào giới hạn số lần đăng nhập sai. `register` từ chối mật khẩu dài hơn **72 byte** (400).
 - **Yêu cầu xác thực:** Không (Public).
 - **Request Body:**
   ```json
@@ -361,7 +362,7 @@ CREATE INDEX IF NOT EXISTS idx_lending_active ON lending_records(user_id, actual
 - **Nghiệp vụ xử lý Backend:**
   0. Bắt buộc có `id_token`; verify với Google (`aud`/`azp` khớp `GOOGLE_CLIENT_ID`, `email_verified = true`). Email lấy từ token, không dùng email trong body. Thiếu/không hợp lệ → 400 `AUTH_FAILED`.
   1. Kiểm tra trong bảng `users` theo `email`.
-  2. Nếu người dùng đã tồn tại: Cập nhật `name`, `avatar_url` (nếu có), lưu `provider = 'google'` và **xoá `password_hash`** (đăng ký local không xác minh email, nên mật khẩu có thể do kẻ khác đặt trước — chống pre-account takeover).
+  2. Nếu người dùng đã tồn tại: Cập nhật `name`, `avatar_url` (nếu có), lưu `provider = 'google'` và **xoá `password_hash`** (đăng ký local không xác minh email, nên mật khẩu có thể do kẻ khác đặt trước — chống pre-account takeover). Chỉ khi tài khoản còn `password_hash` mới tăng `token_version`; các lần đăng nhập Google sau đó (thiết bị thứ hai) không đăng xuất thiết bị khác.
   3. Nếu chưa tồn tại: Tạo mới người dùng với `role = 'Owner'`, `provider = 'google'`, `password_hash = NULL`.
   4. Khởi tạo cấu hình mặc định trong `user_settings` và danh mục mặc định trong `categories` (nếu là tài khoản mới).
   5. Ký và trả về JWT Bearer Token.
@@ -411,7 +412,7 @@ Cấp token mới cho user đang đăng nhập (cùng `token_version`). Response
 - **Yêu cầu xác thực:** Bearer Token.
 
 #### `POST /api/v1/auth/logout-all`
-Thu hồi mọi token đã cấp cho tài khoản (tăng `users.token_version`). Token cũ → 401 `TOKEN_REVOKED`. Đăng nhập Google vào tài khoản local cũng tăng `token_version`.
+Thu hồi mọi token đã cấp cho tài khoản (tăng `users.token_version`). Token cũ → 401 `TOKEN_REVOKED`. Đăng nhập Google lần đầu vào tài khoản còn mật khẩu cũng tăng `token_version`.
 - **Yêu cầu xác thực:** Bearer Token.
 
 > JWT có claim `tv` (token version). Middleware so với `users.token_version`: lệch → 401 `TOKEN_REVOKED`; user đã xoá → 401. FE gặp 401 phải xoá phiên, chuyển về đăng nhập và **giữ nguyên hàng đợi offline**.
@@ -522,7 +523,7 @@ Tạo danh mục phân loại mới.
   ```
 
 #### `DELETE /api/v1/categories/:name`
-Xóa danh mục tự tạo. Lỗi: 400 nếu là danh mục hệ thống (`is_default = true`), 404 nếu không tồn tại, 409 nếu còn vật phẩm đang dùng danh mục ("category is used by N item(s)").
+Xóa danh mục tự tạo. Lỗi: 400 nếu là danh mục hệ thống (`is_default = true`), 404 nếu không tồn tại, 409 nếu còn vật phẩm đang dùng danh mục ("category is used by N item(s)"). Tên chứa `/` gửi dưới dạng `%2F` (percent-encode cả tên như `Uri.encodeComponent`).
 
 Khi tạo/sửa item, `categoryId` (tên hoặc id) phải tồn tại trong danh mục mặc định hoặc của user, nếu không trả 400 `category does not exist`; giá trị lưu là **tên** danh mục.
 
@@ -636,11 +637,11 @@ Xóa thùng chứa.
 Tìm kiếm và lọc danh sách tài sản trong kho.
 - **Query Params:**
   - `q`: Từ khóa tìm kiếm (tên, mô tả, barcode, serial number). Tên và mô tả không phân biệt hoa thường và **bỏ dấu tiếng Việt** (`ban` tìm được `Bàn`, `den` tìm được `Đèn`) nhờ hàm SQL `f_unaccent_vi`; ký tự `%` và `_` trong từ khoá được hiểu theo nghĩa đen.
-  - `boxId`: Lọc theo vị trí lưu trữ.
+  - `boxId`: Lọc theo vị trí lưu trữ (UUID; sai định dạng → 400 `INVALID_ID`).
   - `category`: Lọc theo danh mục.
   - `status`: Lọc theo trạng thái (`stored`, `inUse`, `lent`, `broken`, `disposed`).
   - `isLowStock`: `true` để lọc ra danh sách sắp hết hàng (`quantity + lentQuantity <= min_quantity`).
-  - `isExpired`: `true` để lấy các món đã hết hạn sử dụng.
+  - `isExpired`: `true` để lấy các món đã hết hạn sử dụng (bỏ qua item `disposed`/`lost`/`broken`, như alerts và báo cáo; `isExpiring` cũng vậy).
   - `isExpiring`: `true` để lấy các món sắp hết hạn trong N ngày.
   - `page`: Số trang (mặc định 1).
   - `limit`: Số item trên mỗi trang (mặc định 20, tối đa 200 — giá trị lớn hơn bị cắt về 200).
@@ -719,6 +720,7 @@ Lấy chi tiết toàn bộ thông số của vật phẩm, breadcrumb vị trí
 #### `PUT /api/v1/items/:id`
 Cập nhật toàn bộ thông tin vật phẩm (hỗ trợ chỉnh sửa số lượng, ngưỡng `minQuantity`, giá, ảnh, thông số `customAttributes`).
 - `updatedAt` (tuỳ chọn): phiên bản mà bản sửa dựa trên. Nếu khác `items.updated_at` hiện tại (so ở mức mili giây) → 409 `CONFLICT`, không ghi gì. FE gửi khi phát lại thay đổi offline; không gửi = ghi đè như cũ. `PUT /boxes/:id` có cùng quy tắc.
+- `serialNumber`/`barcode` được trim, `""` lưu thành NULL (cả `POST`). `unit` trống giữ nguyên đơn vị hiện tại. `purchasePrice` âm → 400; để xoá giá gửi `"clearPurchasePrice": true`. Ngày xoá bằng `""`. `categoryId` không đổi thì không kiểm tra lại.
 - Đổi `boxId` ghi một dòng `stock_movements` kiểu move, note `"to <tên box>"` (giống `PATCH /items/:id/move`).
 - Response item có thêm `lentQuantity` (tổng số lượng đang cho mượn từng phần) và `GET /items/:id` có `activeLoans` (mọi khoản mượn đang mở, kể cả từng phần). Low stock tính theo `quantity + lentQuantity <= minQuantity`.
 
@@ -732,7 +734,7 @@ Cập nhật nhanh số lượng tồn kho (tăng/giảm trực tiếp khi xuấ
     "note": "optional"
   }
   ```
-  Hoặc gửi `delta` (số có dấu, cộng vào số lượng hiện tại trong transaction có khoá hàng) thay cho `quantity`; phải có **đúng một** trong hai, nếu không 400 `INVALID_INPUT`. Kết quả âm → 400. Với `delta`, `data` là `{ "id", "quantity" }`. FE xếp hàng thay đổi offline dưới dạng `delta` để nhiều thiết bị cộng dồn được.
+  Hoặc gửi `delta` (số có dấu, cộng vào số lượng hiện tại trong transaction có khoá hàng) thay cho `quantity`; phải có **đúng một** trong hai, nếu không 400 `INVALID_INPUT`. Kết quả âm → 400. `quantity` và `delta` được làm tròn 2 chữ số thập phân; `delta` khác 0 nhưng làm tròn thành 0 → 400. Với `delta`, `data` là `{ "id", "quantity" }`. FE xếp hàng thay đổi offline dưới dạng `delta` để nhiều thiết bị cộng dồn được.
   Với `delta` có thể kèm `idempotencyKey` (chuỗi ≤ 64 ký tự, duy nhất theo user): gửi lại cùng key thì không cộng lần hai (trả số lượng hiện tại), để phát lại hàng đợi offline an toàn.
   `reason` (tuỳ chọn, mặc định `adjust`): `restock | consume | damaged | lost | correction | adjust`; giá trị khác trả 400. Mỗi lần số lượng đổi ghi một dòng `stock_movements`.
 - **Response 200 OK:**
@@ -788,7 +790,7 @@ Xóa vĩnh viễn vật phẩm khỏi hệ thống. Bị chặn (409) nếu item
 #### `POST /api/v1/lending/lend`
 Xuất mượn một vật phẩm.
 - **Nghiệp vụ xử lý:** 
-  1. Kiểm tra vật phẩm có đang ở trạng thái `stored` hoặc `inUse` không (chặn nếu đang `lent`, `broken`, `disposed`).
+  1. Kiểm tra vật phẩm có đang ở trạng thái `stored` hoặc `inUse` không (chặn nếu đang `lent`, `broken`, `disposed`, `lost`, hoặc số lượng bằng 0 → 400).
   2. Tạo bản ghi mới trong bảng `lending_records`.
   3. Cập nhật `item.status = 'lent'`.
   4. Nếu `id` gửi kèm đã tồn tại (khoản mượn khác, hoặc của user khác) → 409 `CONFLICT`.
@@ -999,7 +1001,7 @@ Tải lên ảnh chụp thực tế đồ đạc hoặc ảnh hóa đơn mua hà
 
 6. **Toàn vẹn dữ liệu & xoá:**
    - `type` của box chỉ nhận `room|cabinet|shelf|box|drawer|other`; `status` của item chỉ nhận `stored|inUse|lent|broken|disposed`; `quantity` và `minQuantity` không âm.
-   - Để xoá `minQuantity` khi `PUT /items/:id`, gửi `"clearMinQuantity": true` (gửi `minQuantity: null` bị coi là "không đổi").
+   - Để xoá `minQuantity` khi `PUT /items/:id`, gửi `"clearMinQuantity": true` (gửi `minQuantity: null` bị coi là "không đổi"). Tương tự, `"clearPurchasePrice": true` xoá `purchasePrice`.
    - Xoá item đang `lent` → 409. Xoá box: mặc định `cascade=false` và trả 409 nếu box còn con/item; `cascade=true` xoá cả cây nhưng bị từ chối (409) nếu trong cây có item đang `lent`. Khoản mượn của item bị xoá được xoá theo.
    - Cập nhật item/box dùng optimistic lock theo `updated_at`: nếu bản ghi vừa bị sửa bởi request khác → 409 `CONFLICT`, client nên tải lại.
    - Khoá ngoại ở mức DB: `items.box_id`, `lending_records.item_id`, `boxes.parent_id`. Nếu dữ liệu cũ vi phạm, server dừng khi khởi động (cần dọn dữ liệu).
@@ -1156,6 +1158,8 @@ type ScanLookupResponse struct {
 - Index `uq_boxes_user_label_live` chỉ ràng buộc label với box còn sống.
 - Endpoints (cần auth): `GET /trash`, `POST /trash/items/:id/restore`, `POST /trash/boxes/:id/restore`, `DELETE /trash/items/:id`, `DELETE /trash/boxes/:id`, `DELETE /trash?olderThanDays=N` (dọn thùng rác).
 - Không xóa được item đang có khoản mượn mở.
+- **Xóa vĩnh viễn** (từng item, từng box, dọn thùng rác hay tự dọn) xoá luôn file `photos`/`receiptPhotos` của đúng những item bị xoá, trừ file còn được item khác của user dùng và file nằm trong thư mục của người khác.
+- Xoá vĩnh viễn một box cũng xoá các item trong box đó đã bị xoá riêng trước đấy. Box con đã bị xoá riêng được giữ trong thùng rác và chuyển lên gốc (`parent_id = NULL`), vẫn khôi phục được.
 - **Tự dọn:** Lambda nhận sự kiện EventBridge Scheduler/rule (`source: "aws.events"`, ví dụ `rate(1 day)`) và xóa vĩnh viễn mọi thứ đã nằm trong thùng rác quá 30 ngày (`app.TrashRetentionDays`) của tất cả user, kèm file ảnh/hóa đơn của item bị xóa. Item đang có khoản mượn mở vẫn được giữ lại. Cần tự tạo rule trên AWS trỏ vào function; server HTTP (`cmd/api`) không có job này.
 
 ## Mượn một phần — BIZ-1

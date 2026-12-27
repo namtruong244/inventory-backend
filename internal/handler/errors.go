@@ -26,6 +26,10 @@ func fail(c *gin.Context, invalidCode string, err error) {
 		}
 		return
 	}
+	if apperr.IsBadValue(err) {
+		SendError(c, http.StatusBadRequest, invalidCode, "a value is too long, out of range or contains unsupported characters", nil)
+		return
+	}
 	log.Printf("internal error on %s %s: %v", c.Request.Method, c.FullPath(), err)
 	SendError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Internal server error", nil)
 }

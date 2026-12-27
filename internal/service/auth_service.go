@@ -20,6 +20,7 @@ import (
 	"inventory_backend/internal/apperr"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // NormalizeEmail is the canonical stored form of an email address.
@@ -92,6 +93,11 @@ func (s *authService) Register(name, email, password string) (*AuthResult, error
 		return nil, apperr.Invalid("name, email and password are required")
 	}
 
+	// bcrypt's limit is in bytes, so accented or CJK characters count for more than one.
+	if len(password) > 72 {
+		return nil, apperr.Invalid("password is too long (at most 72 bytes)")
+	}
+
 	// Check existing user
 	existing, _ := s.userRepo.GetByEmail(email)
 	if existing != nil {
@@ -141,6 +147,10 @@ func (s *authService) Register(name, email, password string) (*AuthResult, error
 
 func (s *authService) Login(email, password string) (*AuthResult, error) {
 	user, err := s.userRepo.GetByEmail(NormalizeEmail(email))
+	// Only "no such account" means wrong credentials; a database failure is not the caller's fault.
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
 	if err != nil || user == nil {
 		return nil, apperr.Invalid("invalid email or password")
 	}
@@ -231,7 +241,7 @@ func (s *authService) LoginWithGoogle(email, name string, avatarURL *string, idT
 
 	if strings.HasPrefix(*idToken, "mock_") {
 		if s.cfg.AppEnv != "test" {
-			return nil, errors.New("invalid Google token")
+			return nil, apperr.Invalid("Google authentication failed")
 		}
 	} else {
 		info, err := verifyGoogleToken(*idToken, s.cfg.GoogleClientID)
@@ -268,17 +278,21 @@ func (s *authService) LoginWithGoogle(email, name string, avatarURL *string, idT
 		// Register does not verify email ownership, so a local account may have
 		// been created by someone else. Google just proved the real owner, so
 		// drop the password: nobody can keep using the pre-registered credentials.
+		preRegistered := user.PasswordHash != nil && *user.PasswordHash != ""
 		user.PasswordHash = nil
 		user.Provider = "google"
 		if err := s.userRepo.Update(user); err != nil {
 			return nil, err
 		}
-		// ...and any token issued to the pre-registrant dies with it.
-		if err := s.userRepo.BumpTokenVersion(user.ID); err != nil {
-			return nil, err
-		}
-		if fresh, err := s.userRepo.GetByID(user.ID); err == nil && fresh != nil {
-			user = fresh
+		// ...and any token issued to the pre-registrant dies with it. Accounts without
+		// a password are left alone, so signing in on a second device keeps the first.
+		if preRegistered {
+			if err := s.userRepo.BumpTokenVersion(user.ID); err != nil {
+				return nil, err
+			}
+			if fresh, err := s.userRepo.GetByID(user.ID); err == nil && fresh != nil {
+				user = fresh
+			}
 		}
 	} else {
 		// New user

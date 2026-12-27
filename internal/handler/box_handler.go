@@ -36,7 +36,7 @@ func (h *BoxHandler) List(c *gin.Context) {
 
 	data, err := h.boxService.List(userID, parentID, tree)
 	if err != nil {
-		SendError(c, http.StatusBadRequest, "BAD_REQUEST", err.Error(), nil)
+		fail(c, "BAD_REQUEST", err)
 		return
 	}
 

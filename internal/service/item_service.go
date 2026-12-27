@@ -2,6 +2,7 @@ package service
 
 import (
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -61,6 +62,32 @@ func normalizeDate(field string, v *string) (*string, error) {
 	return nil, apperr.Invalid(field + " must be a date in YYYY-MM-DD format")
 }
 
+// requireText trims a mandatory text field and rejects a blank one.
+func requireText(field, v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", apperr.Invalid(field + " cannot be blank")
+	}
+	return v, nil
+}
+
+// blankToNil trims an optional code; blank means "none" and is stored as NULL.
+func blankToNil(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	t := strings.TrimSpace(*v)
+	if t == "" {
+		return nil
+	}
+	return &t
+}
+
+// RoundQuantity rounds to the two decimals of the numeric(12,2) quantity columns.
+func RoundQuantity(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
 // isStale reports whether the client's version differs from the stored one.
 // Compared at millisecond precision so JSON round-trips through any client survive.
 func isStale(seen *time.Time, current time.Time) bool {
@@ -117,6 +144,7 @@ type UpdateItemRequest struct {
 	IsConsumable       *bool                  `json:"isConsumable"`
 	Status             *string                `json:"status"`
 	PurchasePrice      *float64               `json:"purchasePrice"`
+	ClearPurchasePrice bool                   `json:"clearPurchasePrice"` // true removes the price
 	PurchaseDate       *string                `json:"purchaseDate"`
 	SerialNumber       *string                `json:"serialNumber"`
 	Barcode            *string                `json:"barcode"`
@@ -180,6 +208,11 @@ func (s *itemService) Create(userID uuid.UUID, req CreateItemRequest) (*models.I
 		}
 	}
 
+	name, err := requireText("name", req.Name)
+	if err != nil {
+		return nil, err
+	}
+
 	// Verify target box exists
 	box, err := s.boxRepo.GetByID(req.BoxID, userID)
 	if err != nil || box == nil {
@@ -208,6 +241,9 @@ func (s *itemService) Create(userID uuid.UUID, req CreateItemRequest) (*models.I
 	if req.MinQuantity != nil && *req.MinQuantity < 0 {
 		return nil, apperr.Invalid("minQuantity cannot be negative")
 	}
+	if req.PurchasePrice != nil && *req.PurchasePrice < 0 {
+		return nil, apperr.Invalid("purchasePrice cannot be negative")
+	}
 	purchaseDate, err := normalizeDate("purchaseDate", req.PurchaseDate)
 	if err != nil {
 		return nil, err
@@ -222,8 +258,8 @@ func (s *itemService) Create(userID uuid.UUID, req CreateItemRequest) (*models.I
 	}
 
 	unit := "pcs"
-	if req.Unit != nil && *req.Unit != "" {
-		unit = *req.Unit
+	if req.Unit != nil && strings.TrimSpace(*req.Unit) != "" {
+		unit = strings.TrimSpace(*req.Unit)
 	} else if settings, err := s.settingsRepo.GetByUserID(userID); err == nil && settings != nil {
 		if settings.DefaultUnit != "" {
 			unit = settings.DefaultUnit
@@ -250,7 +286,7 @@ func (s *itemService) Create(userID uuid.UUID, req CreateItemRequest) (*models.I
 		UserID:             userID,
 		BoxID:              req.BoxID,
 		CategoryID:         categoryName,
-		Name:               req.Name,
+		Name:               name,
 		Description:        req.Description,
 		Quantity:           quantity,
 		Unit:               unit,
@@ -259,8 +295,8 @@ func (s *itemService) Create(userID uuid.UUID, req CreateItemRequest) (*models.I
 		Status:             status,
 		PurchasePrice:      req.PurchasePrice,
 		PurchaseDate:       purchaseDate,
-		SerialNumber:       req.SerialNumber,
-		Barcode:            req.Barcode,
+		SerialNumber:       blankToNil(req.SerialNumber),
+		Barcode:            blankToNil(req.Barcode),
 		WarrantyExpiryDate: warrantyDate,
 		ExpiryDate:         expiryDate,
 		Photos:             req.Photos,
@@ -365,7 +401,11 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 	}
 
 	if req.Name != nil {
-		item.Name = *req.Name
+		name, err := requireText("name", *req.Name)
+		if err != nil {
+			return nil, err
+		}
+		item.Name = name
 	}
 	if req.Description != nil {
 		item.Description = *req.Description
@@ -379,7 +419,9 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 		item.BoxID = *req.BoxID
 		movedTo = box
 	}
-	if req.CategoryID != nil {
+	// An unchanged category is not re-checked: an item restored from the trash may
+	// name a category that has since been deleted, and must stay editable.
+	if req.CategoryID != nil && !strings.EqualFold(strings.TrimSpace(*req.CategoryID), item.CategoryID) {
 		categoryName, err := s.resolveCategory(userID, *req.CategoryID)
 		if err != nil {
 			return nil, err
@@ -393,8 +435,8 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 		}
 		item.Quantity = *req.Quantity
 	}
-	if req.Unit != nil {
-		item.Unit = *req.Unit
+	if req.Unit != nil && strings.TrimSpace(*req.Unit) != "" {
+		item.Unit = strings.TrimSpace(*req.Unit)
 	}
 	if req.ClearMinQuantity {
 		item.MinQuantity = nil
@@ -417,7 +459,12 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 		}
 		item.Status = *req.Status
 	}
-	if req.PurchasePrice != nil {
+	if req.ClearPurchasePrice {
+		item.PurchasePrice = nil
+	} else if req.PurchasePrice != nil {
+		if *req.PurchasePrice < 0 {
+			return nil, apperr.Invalid("purchasePrice cannot be negative")
+		}
 		item.PurchasePrice = req.PurchasePrice
 	}
 	if req.PurchaseDate != nil {
@@ -428,10 +475,10 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 		item.PurchaseDate = d
 	}
 	if req.SerialNumber != nil {
-		item.SerialNumber = req.SerialNumber
+		item.SerialNumber = blankToNil(req.SerialNumber)
 	}
 	if req.Barcode != nil {
-		item.Barcode = req.Barcode
+		item.Barcode = blankToNil(req.Barcode)
 	}
 	if req.WarrantyExpiryDate != nil {
 		d, err := normalizeDate("warrantyExpiryDate", req.WarrantyExpiryDate)
@@ -498,6 +545,7 @@ func (s *itemService) UpdateQuantity(userID uuid.UUID, id uuid.UUID, quantity fl
 	if quantity < 0 {
 		return apperr.Invalid("quantity cannot be negative")
 	}
+	quantity = RoundQuantity(quantity)
 	reason, err := checkMovementReason(reason)
 	if err != nil {
 		return err
@@ -514,6 +562,10 @@ func (s *itemService) AdjustQuantity(userID uuid.UUID, id uuid.UUID, delta float
 	if len(idempotencyKey) > 64 {
 		return 0, apperr.Invalid("idempotencyKey must be at most 64 characters")
 	}
+	if delta != 0 && RoundQuantity(delta) == 0 {
+		return 0, apperr.Invalid("delta is too small: quantities keep two decimals")
+	}
+	delta = RoundQuantity(delta)
 	item, _, err := s.itemRepo.ChangeQuantity(id, userID, repository.QuantityChange{Delta: &delta, Reason: reason, Note: note, IdempotencyKey: idempotencyKey})
 	if err != nil {
 		return 0, err

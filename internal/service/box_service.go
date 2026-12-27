@@ -77,8 +77,17 @@ func (s *boxService) Create(userID uuid.UUID, req CreateBoxRequest) (*models.Box
 		}
 	}
 
+	name, err := requireText("name", req.Name)
+	if err != nil {
+		return nil, err
+	}
+	label, err := requireText("label", req.Label)
+	if err != nil {
+		return nil, err
+	}
+
 	// Verify label uniqueness
-	existing, _ := s.boxRepo.GetByLabel(req.Label, &userID)
+	existing, _ := s.boxRepo.GetByLabel(label, &userID)
 	if existing != nil {
 		return nil, apperr.Conflict("a storage space or box with this label already exists")
 	}
@@ -101,10 +110,10 @@ func (s *boxService) Create(userID uuid.UUID, req CreateBoxRequest) (*models.Box
 	box := &models.Box{
 		UserID:      userID,
 		ParentID:    req.ParentID,
-		Name:        req.Name,
+		Name:        name,
 		Type:        boxType,
 		Description: req.Description,
-		Label:       req.Label,
+		Label:       label,
 		Icon:        req.Icon,
 	}
 	if req.ID != nil {
@@ -203,22 +212,23 @@ func (s *boxService) getBoxTree(userID uuid.UUID) ([]*models.Box, error) {
 
 	boxMap := make(map[uuid.UUID]*models.Box)
 	for i := range allBoxes {
-		b := allBoxes[i]
+		b := &allBoxes[i]
 		b.Children = make([]*models.Box, 0)
-		boxMap[b.ID] = &b
+		boxMap[b.ID] = b
 	}
 
-	var rootBoxes []*models.Box
-	for _, b := range boxMap {
-		if b.ParentID == nil {
-			rootBoxes = append(rootBoxes, b)
-		} else if parent, ok := boxMap[*b.ParentID]; ok {
-			parent.Children = append(parent.Children, b)
+	// Walk the slice, not the map, so roots and children keep the name order of ListAll.
+	rootBoxes := make([]*models.Box, 0)
+	for i := range allBoxes {
+		b := &allBoxes[i]
+		if b.ParentID != nil {
+			if parent, ok := boxMap[*b.ParentID]; ok {
+				parent.Children = append(parent.Children, b)
+				continue
+			}
 		}
-	}
-
-	if rootBoxes == nil {
-		rootBoxes = make([]*models.Box, 0)
+		// No parent, or one that is missing: show the box rather than drop it.
+		rootBoxes = append(rootBoxes, b)
 	}
 	return rootBoxes, nil
 }
@@ -233,7 +243,11 @@ func (s *boxService) Update(userID uuid.UUID, id uuid.UUID, req UpdateBoxRequest
 	}
 
 	if req.Name != nil {
-		box.Name = *req.Name
+		name, err := requireText("name", *req.Name)
+		if err != nil {
+			return nil, err
+		}
+		box.Name = name
 	}
 	if req.Type != nil {
 		boxType := strings.ToLower(strings.TrimSpace(*req.Type))
@@ -251,11 +265,15 @@ func (s *boxService) Update(userID uuid.UUID, id uuid.UUID, req UpdateBoxRequest
 		box.Icon = req.Icon
 	}
 	if req.Label != nil && *req.Label != box.Label {
-		existing, _ := s.boxRepo.GetByLabel(*req.Label, &userID)
+		label, err := requireText("label", *req.Label)
+		if err != nil {
+			return nil, err
+		}
+		existing, _ := s.boxRepo.GetByLabel(label, &userID)
 		if existing != nil && existing.ID != box.ID {
 			return nil, apperr.Conflict("label is already taken by another box")
 		}
-		box.Label = *req.Label
+		box.Label = label
 	}
 
 	if err := s.boxRepo.Update(box); err != nil {

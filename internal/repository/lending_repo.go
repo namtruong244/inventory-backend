@@ -16,6 +16,7 @@ var (
 	ErrItemAlreadyLent   = errors.New("item is already currently lent out")
 	ErrItemNotLendable   = errors.New("cannot lend an item with status broken, disposed or lost")
 	ErrQuantityExceeds   = errors.New("quantity exceeds the available stock of the item")
+	ErrNothingToLend     = errors.New("nothing to lend: the item's quantity is 0")
 	ErrLoanNotFound      = errors.New("lending record not found")
 	ErrLoanAlreadyClosed = errors.New("item has already been returned")
 )
@@ -90,6 +91,10 @@ func (r *lendingRepo) LendItem(userID uuid.UUID, record *models.LendingRecord) (
 			return ErrItemAlreadyLent
 		case "broken", "disposed", "lost":
 			return ErrItemNotLendable
+		}
+
+		if item.Quantity <= 0 {
+			return ErrNothingToLend
 		}
 
 		partial := record.Quantity > 0 && record.Quantity < item.Quantity

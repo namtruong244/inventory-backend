@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"net/url"
 
 	"inventory_backend/internal/middleware"
 	"inventory_backend/internal/service"
@@ -67,6 +68,15 @@ func (h *CategoryHandler) Delete(c *gin.Context) {
 	}
 
 	name := c.Param("name")
+	// The router matched on RawPath (see SetupRouter), so the value is still escaped.
+	if c.Request.URL.RawPath != "" {
+		decoded, err := url.PathUnescape(name)
+		if err != nil {
+			SendError(c, http.StatusBadRequest, "INVALID_INPUT", "Invalid category name", nil)
+			return
+		}
+		name = decoded
+	}
 	if name == "" {
 		SendError(c, http.StatusBadRequest, "INVALID_INPUT", "Category name is required", nil)
 		return
