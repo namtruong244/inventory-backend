@@ -288,6 +288,9 @@ func (r *itemRepo) Delete(id uuid.UUID, userID uuid.UUID) error {
 	})
 }
 
+// MsgLentQuantityLocked explains why the stock of a wholly lent item cannot change.
+const MsgLentQuantityLocked = "item is currently lent out; return it before changing its quantity"
+
 func (r *itemRepo) ChangeQuantity(id uuid.UUID, userID uuid.UUID, c QuantityChange) (*models.Item, float64, error) {
 	var item models.Item
 	var applied float64
@@ -322,6 +325,9 @@ func (r *itemRepo) ChangeQuantity(id uuid.UUID, userID uuid.UUID, c QuantityChan
 		applied = math.Round((next-item.Quantity)*100) / 100
 		if applied == 0 {
 			return nil
+		}
+		if item.Status == "lent" {
+			return apperr.Conflict(MsgLentQuantityLocked)
 		}
 		item.Quantity = next
 		if err := tx.Model(&models.Item{}).Where("id = ? AND user_id = ?", id, userID).
@@ -364,7 +370,10 @@ func (r *itemRepo) GetTotalEstimatedValue(userID uuid.UUID) (float64, error) {
 	var total *float64
 	row := r.db.Model(&models.Item{}).
 		Where("user_id = ? AND purchase_price IS NOT NULL AND status NOT IN ('disposed', 'lost')", userID).
-		Select("COALESCE(SUM(purchase_price * quantity), 0)").
+		// Units out on partial loans left quantity but still belong to the user.
+		Select(`COALESCE(SUM(purchase_price * (quantity + COALESCE((
+			SELECT SUM(l.quantity) FROM lending_records l
+			WHERE l.item_id = items.id AND l.is_partial AND l.actual_return_date IS NULL), 0))), 0)`).
 		Row()
 	if err := row.Scan(&total); err != nil {
 		return 0, fmt.Errorf("scan error: %w", err)

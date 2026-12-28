@@ -94,7 +94,7 @@ func TestLendingService_LendItem(t *testing.T) {
 		if _, err := svc.LendItem(user, sameDay); err != nil {
 			t.Errorf("returning on the lent day is allowed: %v", err)
 		}
-		for _, q := range []float64{0, -2} {
+		for _, q := range []float64{0, -2, 0.001} {
 			bad := req()
 			bad.Quantity = &q
 			if _, err := svc.LendItem(user, bad); kindOf(err) != apperr.KindInvalid {

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -19,8 +20,10 @@ func NewBoxHandler(boxService service.BoxService) *BoxHandler {
 	return &BoxHandler{boxService: boxService}
 }
 
+// MoveBoxRequest keeps newParentId raw to tell a missing field (an error) from an
+// explicit null (move to the root).
 type MoveBoxRequest struct {
-	NewParentID *uuid.UUID `json:"newParentId"`
+	NewParentID json.RawMessage `json:"newParentId"`
 }
 
 func (h *BoxHandler) List(c *gin.Context) {
@@ -134,13 +137,23 @@ func (h *BoxHandler) Move(c *gin.Context) {
 		return
 	}
 
-	err = h.boxService.Move(userID, id, req.NewParentID)
+	if req.NewParentID == nil {
+		SendError(c, http.StatusBadRequest, "INVALID_INPUT", "newParentId is required; send null to move the box to the top level", nil)
+		return
+	}
+	var newParentID *uuid.UUID
+	if err := json.Unmarshal(req.NewParentID, &newParentID); err != nil {
+		SendError(c, http.StatusBadRequest, "INVALID_INPUT", "newParentId must be a box ID or null", nil)
+		return
+	}
+
+	err = h.boxService.Move(userID, id, newParentID)
 	if err != nil {
 		fail(c, "MOVE_FAILED", err)
 		return
 	}
 
-	SendSuccess(c, http.StatusOK, gin.H{"id": id, "newParentId": req.NewParentID}, "Box moved successfully")
+	SendSuccess(c, http.StatusOK, gin.H{"id": id, "newParentId": newParentID}, "Box moved successfully")
 }
 
 func (h *BoxHandler) Delete(c *gin.Context) {

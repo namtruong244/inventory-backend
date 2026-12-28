@@ -88,7 +88,11 @@ func (s *lendingService) LendItem(userID uuid.UUID, req LendItemRequest) (*model
 		if *req.Quantity <= 0 {
 			return nil, apperr.Invalid("quantity must be greater than 0")
 		}
-		quantity = *req.Quantity
+		// Rounded like the column, or 0.001 would become an open loan of 0 units.
+		quantity = RoundQuantity(*req.Quantity)
+		if quantity == 0 {
+			return nil, apperr.Invalid("quantity is too small: quantities keep two decimals")
+		}
 	}
 
 	record := &models.LendingRecord{

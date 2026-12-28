@@ -522,6 +522,8 @@ Tạo danh mục phân loại mới.
   }
   ```
 
+Tên trùng (không phân biệt hoa thường) với danh mục mặc định hoặc của user → 409 `CONFLICT`, kể cả khi các request chạy song song.
+
 #### `DELETE /api/v1/categories/:name`
 Xóa danh mục tự tạo. Lỗi: 400 nếu là danh mục hệ thống (`is_default = true`), 404 nếu không tồn tại, 409 nếu còn vật phẩm đang dùng danh mục ("category is used by N item(s)"). Tên chứa `/` gửi dưới dạng `%2F` (percent-encode cả tên như `Uri.encodeComponent`).
 
@@ -621,7 +623,7 @@ Di chuyển thùng chứa sang một vị trí cha khác trong cây phân cấp 
     "newParentId": "b1b017f8-1111-4234-8c81-86a073f47262"
   }
   ```
-  *(Truyền `null` hoặc chuỗi rỗng nếu muốn đưa vị trí này lên tầng gốc cao nhất - Root Level)*.
+  *(Truyền `null` tường minh nếu muốn đưa vị trí này lên tầng gốc cao nhất - Root Level; thiếu field `newParentId` hoặc giá trị không phải UUID → 400 `INVALID_INPUT`)*.
 - **Ràng buộc:** Backend phải kiểm tra tránh tạo chu trình vòng lặp (vị trí cha mới không được trùng với chính nó hoặc nằm trong cây con cháu của nó).
 
 #### `DELETE /api/v1/boxes/:id`
@@ -737,6 +739,7 @@ Cập nhật nhanh số lượng tồn kho (tăng/giảm trực tiếp khi xuấ
   Hoặc gửi `delta` (số có dấu, cộng vào số lượng hiện tại trong transaction có khoá hàng) thay cho `quantity`; phải có **đúng một** trong hai, nếu không 400 `INVALID_INPUT`. Kết quả âm → 400. `quantity` và `delta` được làm tròn 2 chữ số thập phân; `delta` khác 0 nhưng làm tròn thành 0 → 400. Với `delta`, `data` là `{ "id", "quantity" }`. FE xếp hàng thay đổi offline dưới dạng `delta` để nhiều thiết bị cộng dồn được.
   Với `delta` có thể kèm `idempotencyKey` (chuỗi ≤ 64 ký tự, duy nhất theo user): gửi lại cùng key thì không cộng lần hai (trả số lượng hiện tại), để phát lại hàng đợi offline an toàn.
   `reason` (tuỳ chọn, mặc định `adjust`): `restock | consume | damaged | lost | correction | adjust`; giá trị khác trả 400. Mỗi lần số lượng đổi ghi một dòng `stock_movements`.
+  Item đang `lent` (cho mượn toàn bộ) không đổi được số lượng → 409 `CONFLICT`, cả ở đây lẫn `PUT /items/:id`; phải trả đồ trước.
 - **Response 200 OK:**
   ```json
   {
@@ -794,6 +797,7 @@ Xuất mượn một vật phẩm.
   2. Tạo bản ghi mới trong bảng `lending_records`.
   3. Cập nhật `item.status = 'lent'`.
   4. Nếu `id` gửi kèm đã tồn tại (khoản mượn khác, hoặc của user khác) → 409 `CONFLICT`.
+  5. `quantity` (tuỳ chọn) làm tròn 2 chữ số thập phân; làm tròn thành 0 → 400.
 - **Request Body:**
   ```json
   {
@@ -932,7 +936,7 @@ Lọc trạng thái: hết hạn/sắp hết hạn bỏ qua item `disposed|lost|
 ### 4.9. Reports & Inventory Audit (Báo cáo & Kiểm kê)
 
 #### `GET /api/v1/reports/inventory-health`
-Cung cấp dữ liệu phân tích sức khỏe kho tài sản:
+Cung cấp dữ liệu phân tích sức khỏe kho tài sản. `totalEstimatedValue` = tổng `purchasePrice × (quantity + lentQuantity)`, bỏ item `disposed`/`lost`:
 - **Response 200 OK:**
   ```json
   {

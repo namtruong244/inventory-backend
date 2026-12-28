@@ -433,6 +433,11 @@ func (s *itemService) Update(userID uuid.UUID, id uuid.UUID, req UpdateItemReque
 		if *req.Quantity < 0 {
 			return nil, apperr.Invalid("quantity cannot be negative")
 		}
+		// A whole-item loan records the lent quantity; changing the stock meanwhile
+		// would silently lose or invent units when the item comes back.
+		if item.Status == "lent" && RoundQuantity(*req.Quantity) != item.Quantity {
+			return nil, apperr.Conflict(repository.MsgLentQuantityLocked)
+		}
 		item.Quantity = *req.Quantity
 	}
 	if req.Unit != nil && strings.TrimSpace(*req.Unit) != "" {

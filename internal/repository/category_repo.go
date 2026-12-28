@@ -36,7 +36,24 @@ func (r *categoryRepo) List(userID uuid.UUID) ([]models.Category, error) {
 }
 
 func (r *categoryRepo) Create(cat *models.Category) error {
-	return r.db.Create(cat).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if cat.UserID != nil {
+			// Serialize per user so parallel requests cannot both pass the name check.
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", cat.UserID.String()).Error; err != nil {
+				return err
+			}
+			var taken int64
+			if err := tx.Model(&models.Category{}).
+				Where("LOWER(name) = LOWER(?) AND (is_default = true OR user_id = ?)", cat.Name, *cat.UserID).
+				Count(&taken).Error; err != nil {
+				return err
+			}
+			if taken > 0 {
+				return apperr.Conflict("category with this name already exists")
+			}
+		}
+		return tx.Create(cat).Error
+	})
 }
 
 func (r *categoryRepo) GetByName(userID uuid.UUID, name string) (*models.Category, error) {
